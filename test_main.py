@@ -130,3 +130,101 @@ def test_receipt_is_owner_scoped_and_disclaims_external_settlement():
     assert "not proof of external settlement" in receipt.json()["notice"]
     other = auth("receiptother")
     assert client.get(f"/api/v1/transactions/{tid}/receipt", headers=other).status_code == 404
+
+
+def test_santimpay_config_is_sandbox_and_auth_required():
+    assert client.get("/api/v1/payment/santimpay/config").status_code == 401
+    data = client.get("/api/v1/payment/santimpay/config", headers=auth("spconfig")).json()
+    assert data["provider"] == "SantimPay"
+    assert data["environment"] == "sandbox"
+    assert data["live_money_enabled"] is False
+    assert data["payout_enabled"] is False
+
+
+def test_santimpay_checkout_requires_credentials_and_does_not_fake_wallet_credit():
+    h = auth("spcheckout")
+    before = client.get("/api/v1/me", headers=h).json()["user"]["balance_etb"]
+    r = client.post("/api/v1/payment/santimpay/checkout", headers=h, json={
+        "amount": "100", "phone_number": "+251911111111", "reason": "Wallet deposit",
+        "success_url": "https://example.com/success", "failure_url": "https://example.com/failure",
+        "cancel_url": "https://example.com/cancel", "notify_url": "https://example.com/api/v1/payment/santimpay/callback"
+    })
+    assert r.status_code == 503
+    after = client.get("/api/v1/me", headers=h).json()["user"]["balance_etb"]
+    assert after == before
+
+
+def test_santimpay_callback_credits_once_only_after_verified_claims():
+    from main import tx, now, apply_santimpay_result
+    h = auth("spcallback")
+    with tx() as c:
+        c.execute("INSERT INTO santimpay_orders VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("WPG-TEST-CALLBACK", "spcallback", "DEPOSIT", "100.00", "ETB", "Test deposit",
+             "PENDING", None, None, None, now(), now()))
+    claims = {"thirdPartyId": "WPG-TEST-CALLBACK", "txnId": "provider-txn-1",
+              "merId": "test-merchant", "Status": "COMPLETED", "currency": "ETB",
+              "amount": "100", "totalAmount": "100"}
+    before = client.get("/api/v1/me", headers=h).json()["user"]["balance_etb"]
+    apply_santimpay_result(claims)
+    apply_santimpay_result(claims)
+    after = client.get("/api/v1/me", headers=h).json()["user"]["balance_etb"]
+    assert after == before + 100
+
+
+def test_santimpay_callback_rejects_amount_mismatch():
+    from main import tx, now, apply_santimpay_result
+    from fastapi import HTTPException
+    h = auth("spbadcallback")
+    with tx() as c:
+        c.execute("INSERT INTO santimpay_orders VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("WPG-TEST-MISMATCH", "spbadcallback", "DEPOSIT", "100.00", "ETB", "Test deposit",
+             "PENDING", None, None, None, now(), now()))
+    claims = {"thirdPartyId": "WPG-TEST-MISMATCH", "txnId": "provider-txn-2",
+              "merId": "test-merchant", "Status": "COMPLETED", "currency": "ETB",
+              "amount": "99", "totalAmount": "99"}
+    try:
+        apply_santimpay_result(claims)
+        assert False, "Expected amount mismatch rejection"
+    except HTTPException as exc:
+        assert exc.status_code == 400
+
+
+def test_santimpay_payout_is_admin_restricted_and_disabled_by_default():
+    h = auth("sppayout")
+    r = client.post("/api/v1/payment/santimpay/payout", headers=h, json={
+        "amount": "100", "reason": "Test payout", "payment_method": "Telebirr",
+        "receiver_account_number": "+251911111111", "client_reference": "WINGSPAY-TEST-1",
+        "notify_url": "https://example.com/api/v1/payment/santimpay/callback"
+    })
+    assert r.status_code == 403
+
+
+def test_santimpay_checkout_persists_pending_order_and_binds_return_url(monkeypatch):
+    import main
+    class FakeSantimPay:
+        environment = "sandbox"
+        configured = True
+        async def initiate_checkout(self, order_id, amount, reason, phone, success, failure, cancel, notify, currency):
+            assert amount == "25.00"
+            assert phone == "+251911111111"
+            assert currency == "ETB"
+            assert order_id in success and "order_id=" in success
+            return {"url": "https://sandbox.santimpay.com/checkout/test"}
+    monkeypatch.setattr(main, "SANTIMPAY", FakeSantimPay())
+    h = auth("spmockcheckout")
+    r = client.post("/api/v1/payment/santimpay/checkout", headers=h, json={
+        "amount": "25", "phone_number": "+251911111111", "reason": "Wallet deposit",
+        "success_url": "https://example.com/success", "failure_url": "https://example.com/failure",
+        "cancel_url": "https://example.com/cancel", "notify_url": "https://example.com/api/v1/payment/santimpay/callback"
+    })
+    assert r.status_code == 200
+    assert r.json()["status"] == "pending"
+    assert r.json()["checkout_url"].startswith("https://sandbox.santimpay.com/")
+    c = main.connect()
+    try:
+        row = c.execute("SELECT status, checkout_url FROM santimpay_orders WHERE order_id=?",
+                        (r.json()["order_id"],)).fetchone()
+        assert row["status"] == "PENDING"
+        assert row["checkout_url"] == r.json()["checkout_url"]
+    finally:
+        c.close()

@@ -1,27 +1,36 @@
-# WingsPay v4.4 — Integration and verification report
+# WingsPay v4.6 — SantimPay Sandbox Integration and Verification Report
 
-## Source merge
-This build uses the full WingsPay v4.3 application as its base and merges the Africa provider-directory work from the earlier `WingsPay_Africa_API_v1` build. The provider directory was not allowed to replace the richer v4.3 UI/API features.
+## Source baseline
+This release continues from the deployed WingsPay v4.5 Airline Focused source. It preserves the airline service catalogue, ticket demo, wallet ledger, transaction receipts, provider directory, and existing UI structure.
 
-## Preserved from v4.3
-- Professional navy / muted-gold / light-neutral interface.
-- Transfer screen with Wallet and Bank categories and provider selection.
-- Receive Money screen with QR explicitly marked not active.
-- Ethiopian Airlines ticket mock and separate airline services section.
-- Automatic reference generation; no user-entered reference.
-- API-key exposure removed; demo-only health reporting and explicit simulated transaction states.
-- No real funds movement or external provider integration.
-
-## Added in v4.4
-- Provider catalogue module for pawaPay, Onafriq, SantimPay, PAPSS and Flutterwave.
-- Authenticated provider catalogue and country-capability endpoints.
-- Destination-country provider directory in the Transfer screen.
-- Conservative country-level assertions; unknown country coverage is not presented as confirmed.
-- WingsPay-prefixed environment variables with legacy KinfPay aliases.
-- WingsPay reference prefix and updated README/tests.
+## Added in v4.6
+- SantimPay server-side adapter with ES256 request signing using a private PEM key held only in server environment variables.
+- Sandbox-first hosted checkout endpoint and a new Add Money flow in the Receive screen.
+- Payment-order persistence and customer-owned order status lookup.
+- Callback signature verification using the separate SantimPay callback public key.
+- Callback validation for merchant ID, order ID, currency and amount.
+- Idempotent wallet crediting: the wallet is credited once only after a verified `COMPLETED` provider result; redirects alone never credit funds.
+- Signed transaction-status polling to reconcile pending/timeout cases.
+- Payout endpoint protected by a WingsPay administrator key and an explicit payout-enable flag; payout records are reconciled separately and do not debit a customer's wallet.
+- Live mode locked unless an explicit server-side acknowledgement is configured.
+- Updated `.env.example`, README and tests.
 
 ## Verification
-Verification completed: `python -m py_compile main.py ui.py payment_providers.py test_main.py` passed; `pytest -q` passed with **12 tests passed**.
+- `python -m compileall -q .` passed.
+- `pytest -q` passed: **20 tests passed**.
+- Browser UI JavaScript syntax check (`node --check`) passed.
+- Tests cover authentication, existing airline/wallet behavior, provider directory, receipts, missing SantimPay credentials, pending checkout persistence, callback idempotency, amount mismatch rejection, and payout access controls.
 
-## Limitations
-No provider credentials, merchant accounts, live collection/payout rails, airline API or regulatory approvals are configured. The directory is informational only. A provider being listed does not mean WingsPay is approved to use it.
+## Configuration required before an end-to-end provider test
+- SantimPay sandbox merchant ID.
+- SantimPay sandbox API private key PEM.
+- SantimPay sandbox callback verification public key PEM.
+- Public HTTPS deployment URL for the callback.
+- For payout testing, separate SantimPay payout enablement and registered payout server IP address, plus WingsPay admin action key.
+
+## Safety and limitations
+- This is a sandbox integration. It does not move real money.
+- No SantimPay merchant credentials were available in the source package, so an actual remote sandbox checkout was not executed in this build test.
+- Payouts are disabled by default. They draw from the merchant's SantimPay balance, not an end-user wallet.
+- Do not enable live mode until merchant approval, live credentials, callback verification key, HTTPS callback and operational controls are in place.
+- Ethiopian Airlines ticketing and service fulfilment remain mock/demo until official airline integration access is granted.

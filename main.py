@@ -2,15 +2,17 @@
 import hashlib, hmac, os, re, secrets, sqlite3, time, uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional
 
 import uvicorn
-from fastapi import FastAPI, Depends, Header, HTTPException
+from fastapi import FastAPI, Depends, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from ui import PAGE
+from santimpay_gateway import SantimPayGateway
 
 DB_PATH = os.getenv("WINGSPAY_DB", os.getenv("KINFPAY_DB", "wingspay_ledger.db"))     # on Render use a persistent disk or Postgres
 DEMO = os.getenv("WINGSPAY_DEMO_MODE", os.getenv("KINFPAY_DEMO_MODE", "1")) == "1"        # sandbox money only; set 0 for production
@@ -20,7 +22,7 @@ FEE_RATE, EAG_SHARE = Decimal("0.02"), Decimal("0.35")
 RATES = {"USD": Decimal(1), "EUR": Decimal("0.92"), "ETB": Decimal(125),
          "KES": Decimal(129), "NGN": Decimal(1550)}
 
-app = FastAPI(title="WingsPay API", version="4.5.0",
+app = FastAPI(title="WingsPay API", version="4.6.0",
               description="One API, One Africa — unified Pan-African payments")
 
 # ---------- helpers ----------
@@ -59,7 +61,16 @@ def init_db():
       recipient_name TEXT, destination_rail TEXT, sender_currency TEXT, receiver_currency TEXT,
       amount TEXT, total_fee TEXT, eag_share TEXT, wahid_share TEXT, delivered_amount TEXT,
       reference TEXT, timestamp TEXT, status TEXT);
-    CREATE INDEX IF NOT EXISTS ix_tx_user ON txs(username);""")
+    CREATE INDEX IF NOT EXISTS ix_tx_user ON txs(username);
+    CREATE TABLE IF NOT EXISTS santimpay_orders(
+      order_id TEXT PRIMARY KEY, username TEXT NOT NULL, order_type TEXT NOT NULL,
+      amount TEXT NOT NULL, currency TEXT NOT NULL, reason TEXT NOT NULL,
+      status TEXT NOT NULL, provider_txn_id TEXT, checkout_url TEXT,
+      callback_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS santimpay_callback_events(
+      txn_id TEXT NOT NULL, order_id TEXT NOT NULL, status TEXT NOT NULL,
+      received_at TEXT NOT NULL, PRIMARY KEY(txn_id, status));
+    """)
     c.close()
 
 init_db()
@@ -418,6 +429,177 @@ def transaction_receipt(transaction_id: str, user=Depends(current_user)):
         "notice": "This is a WingsPay prototype receipt. It is not proof of external settlement, ticket issuance, or airline service fulfilment."
     }
 
+# ---------- SantimPay gateway integration (sandbox-first) ----------
+from pydantic import AnyHttpUrl
+
+class SantimPayCheckout(BaseModel):
+    amount: Decimal = Field(gt=0, le=1000000, decimal_places=2)
+    phone_number: str = Field(pattern=r"^\+251[0-9]{9}$")
+    reason: str = Field(min_length=3, max_length=120)
+    success_url: str
+    failure_url: str
+    cancel_url: str
+    notify_url: str
+
+class SantimPayPayout(BaseModel):
+    amount: Decimal = Field(gt=0, le=1000000, decimal_places=2)
+    reason: str = Field(min_length=3, max_length=120)
+    payment_method: str = Field(min_length=2, max_length=50)
+    receiver_account_number: str = Field(min_length=5, max_length=40)
+    client_reference: str = Field(min_length=5, max_length=80)
+    notify_url: str
+    bank: Optional[str] = Field(default=None, max_length=80)
+    receiver_phone_number: Optional[str] = Field(default=None, max_length=20)
+
+SANTIMPAY = SantimPayGateway()
+
+@app.get("/api/v1/payment/santimpay/config")
+def santimpay_config(user=Depends(current_user)):
+    return {"provider": "SantimPay", "environment": SANTIMPAY.environment,
+            "configured": SANTIMPAY.configured,
+            "checkout_enabled": SANTIMPAY.configured,
+            "payout_enabled": SANTIMPAY.configured and os.getenv("SANTIMPAY_PAYOUTS_ENABLED", "0") == "1",
+            "live_money_enabled": False,
+            "note": "Sandbox checkout only until credentials are configured. Payouts require separate provider approval and server-side enablement."}
+
+@app.post("/api/v1/payment/santimpay/checkout")
+async def santimpay_checkout(p: SantimPayCheckout, user=Depends(current_user)):
+    if p.amount < Decimal("5.00"):
+        raise HTTPException(400, "SantimPay checkout minimum is 5 ETB.")
+    if not SANTIMPAY.configured:
+        raise HTTPException(503, "SantimPay sandbox credentials are not configured yet.")
+    order_id = f"WPG-{uuid.uuid4().hex.upper()}"
+    amount = str(q2(p.amount))
+    def with_order(url: str) -> str:
+        parts = urlsplit(url)
+        query = dict(parse_qsl(parts.query, keep_blank_values=True))
+        query["order_id"] = order_id
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+    with tx() as c:
+        c.execute("INSERT INTO santimpay_orders VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (order_id, user["username"], "DEPOSIT", amount, "ETB", p.reason,
+                   "CREATED", None, None, None, now(), now()))
+    try:
+        result = await SANTIMPAY.initiate_checkout(order_id, amount, p.reason,
+            p.phone_number, with_order(p.success_url), with_order(p.failure_url),
+            with_order(p.cancel_url), p.notify_url, "ETB")
+    except HTTPException:
+        with tx() as c:
+            c.execute("UPDATE santimpay_orders SET status='INITIATION_FAILED', updated_at=? WHERE order_id=? AND status='CREATED'", (now(), order_id))
+        raise
+    checkout_url = result.get("url")
+    if not checkout_url:
+        raise HTTPException(502, "SantimPay did not return a checkout URL.")
+    with tx() as c:
+        c.execute("UPDATE santimpay_orders SET status='PENDING', checkout_url=?, updated_at=? WHERE order_id=?",
+                  (checkout_url, now(), order_id))
+    return {"status": "pending", "provider": "SantimPay", "environment": SANTIMPAY.environment,
+            "order_id": order_id, "amount": f"{amount} ETB", "checkout_url": checkout_url,
+            "message": "Payment started. Wallet credit is added only after a verified COMPLETED callback or status check."}
+
+@app.get("/api/v1/payment/santimpay/orders/{order_id}")
+async def santimpay_order_status(order_id: str, user=Depends(current_user)):
+    c = connect()
+    try:
+        row = c.execute("SELECT * FROM santimpay_orders WHERE order_id=? AND username=?",
+                        (order_id, user["username"])).fetchone()
+    finally:
+        c.close()
+    if not row:
+        raise HTTPException(404, "Payment order not found.")
+    data = dict(row)
+    if data["status"] not in {"COMPLETED", "FAILED", "CANCELLED", "INITIATION_FAILED"} and SANTIMPAY.configured:
+        result = await SANTIMPAY.transaction_status(order_id)
+        claims = result.get("data", result)
+        status = claims.get("Status") or claims.get("status") or data["status"]
+        if status in {"COMPLETED", "FAILED", "CANCELLED"}:
+            apply_santimpay_result(claims)
+        data["status"] = status
+    return {"provider": "SantimPay", "order_id": order_id, "status": data["status"],
+            "amount": f"{data['amount']} {data['currency']}",
+            "checkout_url": data["checkout_url"], "sandbox": SANTIMPAY.environment == "sandbox"}
+
+def apply_santimpay_result(claims: dict):
+    order_id = str(claims.get("thirdPartyId") or claims.get("id") or "")
+    txn_id = str(claims.get("txnId") or claims.get("santimPayTxnId") or "")
+    status = str(claims.get("Status") or claims.get("status") or "UNKNOWN").upper()
+    if not order_id or not txn_id:
+        raise HTTPException(400, "Callback is missing transaction identifiers.")
+    if status not in {"COMPLETED", "FAILED", "CANCELLED", "PENDING", "PENDING_APPROVAL", "PENDING_PAYMENT", "PENDING_INVOICE_PAYMENT", "MERCHANT_APPROVAL_REQUIRED"}:
+        status = "UNKNOWN"
+    with tx() as c:
+        order = c.execute("SELECT * FROM santimpay_orders WHERE order_id=?", (order_id,)).fetchone()
+        if not order:
+            raise HTTPException(404, "WingsPay order not found for this callback.")
+        if claims.get("currency") and claims.get("currency") != order["currency"]:
+            raise HTTPException(400, "Callback currency does not match the WingsPay order.")
+        if status == "COMPLETED":
+            paid_total = (claims.get("amount") if order["order_type"] == "PAYOUT"
+                          else (claims.get("totalAmount") or claims.get("amount")))
+            if paid_total is None or q2(Decimal(str(paid_total))) != q2(Decimal(order["amount"])):
+                raise HTTPException(400, "Callback amount does not match the WingsPay order.")
+        # Do not let an out-of-order pending callback downgrade a final state.
+        if order["status"] in {"COMPLETED", "FAILED", "CANCELLED"} and status not in {"COMPLETED", "FAILED", "CANCELLED"}:
+            return
+        inserted = c.execute("INSERT OR IGNORE INTO santimpay_callback_events VALUES(?,?,?,?)",
+                             (txn_id, order_id, status, now())).rowcount
+        if not inserted:
+            return
+        if status == "COMPLETED" and order["status"] != "COMPLETED":
+            if order["order_type"] == "DEPOSIT":
+                # Credit exactly once, only after signature + merchant + order verification.
+                c.execute("UPDATE users SET etb=etb+? WHERE username=?",
+                          (minor(Decimal(order["amount"])), order["username"]))
+                record(c, order["username"], "DEPOSIT", "SantimPay Wallet Top-up",
+                       "SantimPay", "ETB", "ETB", Decimal(order["amount"]), Decimal("0"),
+                       Decimal(order["amount"]), order_id, prefix="DEP", status="success")
+            elif order["order_type"] == "PAYOUT":
+                record(c, order["username"], "PAYOUT", "SantimPay Payout",
+                       "SantimPay", "ETB", "ETB", Decimal(order["amount"]), Decimal("0"),
+                       Decimal(order["amount"]), order_id, prefix="PO", status="success")
+        c.execute("UPDATE santimpay_orders SET status=?, provider_txn_id=?, callback_json=?, updated_at=? WHERE order_id=?",
+                  (status, txn_id, __import__("json").dumps(claims, default=str), now(), order_id))
+
+@app.post("/api/v1/payment/santimpay/callback")
+async def santimpay_callback(request: Request, signed_token: Optional[str] = Header(None, alias="Signed-Token")):
+    claims = SANTIMPAY.verify_callback(signed_token or "")
+    # Body is intentionally not trusted: SantimPay signs the JWT claims, not the JSON body.
+    apply_santimpay_result(claims)
+    return {"status": "accepted"}
+
+@app.post("/api/v1/payment/santimpay/payout")
+async def santimpay_payout(p: SantimPayPayout, admin_key: Optional[str] = Header(None, alias="X-WingsPay-Admin-Key"), user=Depends(current_user)):
+    expected = os.getenv("WINGSPAY_ADMIN_ACTION_KEY", "")
+    if not expected or not admin_key or not hmac.compare_digest(admin_key, expected):
+        raise HTTPException(403, "Payouts are restricted to an authorized WingsPay administrator.")
+    if os.getenv("SANTIMPAY_PAYOUTS_ENABLED", "0") != "1":
+        raise HTTPException(403, "Payouts are disabled. SantimPay must enable payout access for this merchant first.")
+    payout_id = f"WPO-{uuid.uuid4().hex.upper()}"
+    client_reference = f"WPG-{uuid.uuid4().hex.upper()}"
+    amount = str(q2(p.amount))
+    with tx() as c:
+        c.execute("INSERT INTO santimpay_orders VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (payout_id, user["username"], "PAYOUT", amount, "ETB", p.reason,
+             "CREATED", None, None, None, now(), now()))
+    try:
+        result = await SANTIMPAY.payout(payout_id, amount, p.reason,
+            p.payment_method, p.receiver_account_number, client_reference,
+            p.notify_url, p.bank, p.receiver_phone_number)
+    except HTTPException:
+        # A timeout/5xx may mean the provider received the request. Keep the ID for status reconciliation.
+        with tx() as c:
+            c.execute("UPDATE santimpay_orders SET status='SUBMISSION_UNKNOWN', updated_at=? WHERE order_id=?",
+                      (now(), payout_id))
+        raise
+    with tx() as c:
+        c.execute("UPDATE santimpay_orders SET status=?, provider_txn_id=?, callback_json=?, updated_at=? WHERE order_id=?",
+            (str(result.get("status", "PENDING")).upper(), str(result.get("txnId") or ""),
+             __import__("json").dumps(result, default=str), now(), payout_id))
+    return {"status": result.get("status", "submitted"), "provider": "SantimPay",
+            "payout_id": payout_id, "client_reference": client_reference,
+            "provider_response": result,
+            "message": "Payout submission is not proof of delivery. Verify the final provider status."}
+
 @app.get("/health")
 def health():
     try:
@@ -428,7 +610,9 @@ def health():
         raise HTTPException(503, "Database unavailable.")
     return {"status": "healthy", "brand": "WingsPay",
             "database": "connected", "demo_mode": DEMO,
-            "payment_rails_live": False, "airline_integration_live": False}
+            "payment_rails_live": False, "airline_integration_live": False,
+            "santimpay_configured": SANTIMPAY.configured,
+            "santimpay_environment": SANTIMPAY.environment}
 
 @app.get("/", response_class=HTMLResponse)
 def home():

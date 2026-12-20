@@ -77,10 +77,16 @@ input:focus,select:focus{outline:2px solid var(--navy)}
   <div class="row" style="margin-bottom:10px"><h3>የቅርብ ጊዜ ግብይቶች</h3><a class="gold" href="#" onclick="go('history');return false" style="font-size:13px">ሁሉም</a></div><div id="recent"></div>
  </section>
 
- <section id="v-receive" class="hidden"><div class="card"><h3>ገንዘብ ተቀበል / Receive money</h3>
-  <p class="mut">QR-based wallet receiving is planned for the next development phase. No receiving QR is active in this prototype.</p>
+ <section id="v-receive" class="hidden"><div class="card"><h3>ገንዘብ ጨምር / Add money</h3>
+  <p class="mut">SantimPay hosted checkout · Sandbox mode. Use an Ethiopian phone number in +251 format. Your wallet is credited only after the provider confirms payment.</p>
+  <label for="spAmount">Amount (ETB, minimum 5)</label><input id="spAmount" type="number" min="5" step="0.01" inputmode="decimal" value="100">
+  <label for="spPhone">Phone number (+2519XXXXXXXX)</label><input id="spPhone" type="tel" placeholder="+251911111111" autocomplete="tel">
+  <label for="spReason">Payment reason</label><input id="spReason" value="WingsPay wallet deposit" maxlength="120">
+  <button class="btn" onclick="startSantimPayCheckout()">Continue to SantimPay</button><div id="spMsg" class="msg"></div>
+  <div style="border-top:1px solid var(--line);margin-top:16px;padding-top:14px"><h3 style="font-size:14px">Check payment status</h3>
+  <label for="spOrderId">WingsPay order ID</label><input id="spOrderId" placeholder="WPG-…">
+  <button class="btn alt" onclick="checkSantimPayOrder()">Check status</button><div id="spStatusMsg" class="msg"></div></div>
   <div class="key" style="color:var(--navy)">Wallet ID: <span id="receiveId"></span></div>
-  <p class="mut">Share only your Wallet ID for prototype demonstrations. Do not share passwords, session tokens or API credentials.</p>
  </div></section>
 
  <section id="v-tickets" class="hidden"><div class="card"><h3>የትኬት ክፍያ / Ticket payment</h3><p class="mut">Ethiopian Airlines</p>
@@ -115,7 +121,7 @@ input:focus,select:focus{outline:2px solid var(--navy)}
  <section id="v-settings" class="hidden"><div class="card"><h3>መገለጫ / Profile</h3>
   <label for="pName">Full name</label><input id="pName"><label for="pContact">Phone / email</label><input id="pContact">
   <button class="btn alt" onclick="saveProfile()">Save</button><div id="pMsg" class="msg"></div></div>
-  <div class="card"><h3>Developer resources</h3><p class="mut">API documentation is for sandbox development. No live payment provider or airline connection is configured.</p>
+  <div class="card"><h3>Developer resources</h3><p class="mut">SantimPay sandbox checkout is supported when test credentials are configured. Cross-border transfer rails and the official airline API are not connected.</p>
   <a class="gold" href="/docs" target="_blank" rel="noopener">Open API docs</a>
   <button class="btn bad" onclick="logout()">ውጣ / Sign out</button></div></section>
 
@@ -148,7 +154,7 @@ async function doAuth(){try{
 function logout(){if(T)fetch('/api/v1/auth/logout',{method:'POST',headers:{Authorization:'Bearer '+T}}).catch(()=>{});
  T=null;U=null;sessionStorage.removeItem('wt');boot()}
 async function load(){const d=await api('/api/v1/me');U=d.user;TX=d.transactions;draw()}
-function boot(){$('auth').classList.toggle('hidden',!!T);$('app').classList.toggle('hidden',!T);if(T)load().then(()=>{go('home');loadProviderDirectory()}).catch(()=>{})}
+function boot(){$('auth').classList.toggle('hidden',!!T);$('app').classList.toggle('hidden',!T);if(T)load().then(()=>{go('home');loadProviderDirectory();checkSantimPayReturn()}).catch(()=>{})}
 function go(v){['home','receive','tickets','airline-services','transfer','history','settings'].forEach(x=>{$('v-'+x).classList.toggle('hidden',x!=v);const n=$('n-'+x);if(n)n.className=x==v?'on':''});
  if(v=='home'||v=='history')load().catch(()=>{});scrollTo(0,0)}
 function toggleBal(){hide=!hide;draw()}
@@ -180,6 +186,13 @@ async function loadProviderDirectory(){try{
  $('providerDirectory').innerHTML=`<b>Country check: ${esc(country)}</b><div>${esc(localNames)}</div><div style="margin-top:8px"><b>Provider directory</b>${cards}</div><small style="display:block;margin-top:8px;color:var(--bad)">Directory only: no provider is connected. Country listing does not mean WingsPay has merchant approval or live payout access.</small>`;
  }catch(e){$('providerDirectory').textContent='Provider directory unavailable: '+e.message}}
 
+async function startSantimPayCheckout(){try{
+ const origin=window.location.origin;
+ const d=await api('/api/v1/payment/santimpay/checkout','POST',{amount:$('spAmount').value,phone_number:$('spPhone').value.trim(),reason:$('spReason').value.trim(),success_url:origin+'/?sp_return=success',failure_url:origin+'/?sp_return=failure',cancel_url:origin+'/?sp_return=cancel',notify_url:origin+'/api/v1/payment/santimpay/callback'});
+ $('spOrderId').value=d.order_id;say('spMsg','Payment request created. Opening secure SantimPay checkout. Order: '+d.order_id,1);window.location.assign(d.checkout_url);
+ }catch(e){say('spMsg',e.message)}}
+async function checkSantimPayOrder(){try{const id=$('spOrderId').value.trim();if(!id)throw new Error('Enter the WingsPay order ID.');const d=await api('/api/v1/payment/santimpay/orders/'+encodeURIComponent(id));say('spStatusMsg','SantimPay status: '+d.status+' · '+d.amount+(d.status==='COMPLETED'?' · Wallet credited after verification.':''),d.status==='COMPLETED')}catch(e){say('spStatusMsg',e.message)}}
+async function checkSantimPayReturn(){const q=new URLSearchParams(window.location.search),id=q.get('order_id');if(!id)return;$('spOrderId').value=id;go('receive');await checkSantimPayOrder();history.replaceState({},document.title,window.location.pathname)}
 async function sendMoney(){try{const d=await api('/api/v1/transfer','POST',{recipient_name:$('txWho').value||'Partner Merchant',destination_rail:$('provider').value,sender_currency:$('txFrom').value,receiver_currency:$('txTo').value,amount:$('txAmt').value});
  U=d.updated_user;draw();say('txMsg','SANDBOX ONLY · No money was sent. Estimated recipient amount: '+d.delivered_amount+' · Fee: '+d.total_fee+' · Generated reference: '+d.reference,1)}catch(e){say('txMsg',e.message)}}
 async function payAirlineService(){try{const d=await api('/api/v1/airline/services/pay','POST',{service:$('airService').value,passenger_name:$('airPassenger').value,flight_number:$('airFlight').value,currency:$('airCurrency').value,amount:$('airAmount').value});U=d.updated_user;draw();say('airMsg','SANDBOX ONLY · '+d.paid+' · Generated reference: '+d.reference,1)}catch(e){say('airMsg',e.message)}}

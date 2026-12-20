@@ -32,9 +32,9 @@ _PROVIDERS = [
         "coverage_type": "country_specific_gateway", "country_codes": ["ET"],
         "directions": ["collect", "disburse"],
         "methods": ["telebirr", "cbe_birr", "mpesa", "bank_transfer", "card"],
-        "integration_status": "not_connected_credentials_missing",
-        "onboarding": "merchant_account_business_documents_and_live_approval_required",
-        "notes": "Payout access must be separately enabled by SantimPay. No merchant account is configured in WingsPay.",
+        "integration_status": "sandbox_adapter_ready_credentials_required",
+        "onboarding": "sandbox_credentials_required_live_merchant_approval_required",
+        "notes": "WingsPay includes a sandbox checkout, signed callback and status adapter. No merchant credentials are configured. Payout access must be separately enabled by SantimPay.",
         "website": "https://www.santimpay.com/", "docs_url": "https://www.santimpay.com/docs/gateway/index.html",
     },
     {

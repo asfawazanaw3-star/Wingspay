@@ -1,4 +1,4 @@
-"""WingsPay v4.4 — FastAPI backend with provider directory (sandbox only)."""
+"""WingsPay v4.5 — airline-focused sandbox prototype with receipts and service catalogue."""
 import hashlib, hmac, os, re, secrets, sqlite3, time, uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -20,7 +20,7 @@ FEE_RATE, EAG_SHARE = Decimal("0.02"), Decimal("0.35")
 RATES = {"USD": Decimal(1), "EUR": Decimal("0.92"), "ETB": Decimal(125),
          "KES": Decimal(129), "NGN": Decimal(1550)}
 
-app = FastAPI(title="WingsPay API", version="4.4.0",
+app = FastAPI(title="WingsPay API", version="4.5.0",
               description="One API, One Africa — unified Pan-African payments")
 
 # ---------- helpers ----------
@@ -332,6 +332,38 @@ def airline_services(user=Depends(current_user)):
     return {"airline": "Ethiopian Airlines", "services": sorted(AIRLINE_SERVICES),
             "sandbox": True, "integration_live": False}
 
+
+AIRLINE_SERVICE_CATALOG = [
+    {"id": "food_beverage", "name": "In-flight Food & Beverage",
+     "description": "Pre-order or pay for eligible onboard meals and refreshments.",
+     "required_details": ["passenger_name", "flight_number"], "fulfilment": "airline_confirmation_required"},
+    {"id": "extra_baggage", "name": "Extra Baggage Payment",
+     "description": "Request payment for additional baggage allowance.",
+     "required_details": ["passenger_name", "flight_number", "booking_reference"], "fulfilment": "airline_confirmation_required"},
+    {"id": "inflight_wifi", "name": "In-flight Wi-Fi",
+     "description": "Pay for an eligible onboard connectivity package.",
+     "required_details": ["passenger_name", "flight_number"], "fulfilment": "airline_confirmation_required"},
+    {"id": "airport_partner", "name": "Airport Services / Partner Merchant",
+     "description": "Pay participating airport or approved partner merchants.",
+     "required_details": ["passenger_name", "flight_number", "merchant_id"], "fulfilment": "merchant_integration_required"},
+    {"id": "lounge", "name": "Lounge Payment",
+     "description": "Pay for lounge access where the passenger and airport are eligible.",
+     "required_details": ["passenger_name", "flight_number", "airport"], "fulfilment": "airline_confirmation_required"},
+    {"id": "travel_packages", "name": "Travel Packages",
+     "description": "Purchase eligible travel add-ons and packages.",
+     "required_details": ["passenger_name", "flight_number", "package_id"], "fulfilment": "airline_confirmation_required"},
+    {"id": "onboard_qr", "name": "QR Scan & Pay — Onboard Cashier",
+     "description": "Scan an approved onboard merchant QR and review the order before payment.",
+     "required_details": ["flight_number", "merchant_id", "order_id"], "fulfilment": "merchant_qr_integration_required"},
+]
+
+
+@app.get("/api/v1/airline/services/catalog")
+def airline_service_catalog(user=Depends(current_user)):
+    return {"airline": "Ethiopian Airlines", "items": AIRLINE_SERVICE_CATALOG,
+            "sandbox": True, "integration_live": False,
+            "notice": "Catalogue preview only. Payment and service fulfilment require official airline or merchant integration."}
+
 @app.post("/api/v1/airline/services/pay")
 def pay_airline_service(p: AirlineServicePayment, user=Depends(current_user)):
     if p.service not in AIRLINE_SERVICES:
@@ -362,6 +394,29 @@ def my_transactions(user=Depends(current_user)):
     finally:
         c.close()
     return {"brand": "WingsPay", "total_transactions": len(rows), "records": rows}
+
+
+@app.get("/api/v1/transactions/{transaction_id}/receipt")
+def transaction_receipt(transaction_id: str, user=Depends(current_user)):
+    """Return a receipt only to the account that owns the transaction."""
+    c = connect()
+    try:
+        row = c.execute(
+            "SELECT * FROM txs WHERE transaction_id=? AND username=?",
+            (transaction_id, user["username"])
+        ).fetchone()
+    finally:
+        c.close()
+    if not row:
+        raise HTTPException(404, "Transaction not found.")
+    item = dict(row)
+    return {
+        "brand": "WingsPay", "receipt_type": "sandbox_transaction_receipt",
+        "transaction": item,
+        "verification": {"status": item["status"], "reference": item["reference"],
+                          "transaction_id": item["transaction_id"]},
+        "notice": "This is a WingsPay prototype receipt. It is not proof of external settlement, ticket issuance, or airline service fulfilment."
+    }
 
 @app.get("/health")
 def health():

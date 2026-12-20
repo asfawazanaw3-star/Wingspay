@@ -105,3 +105,28 @@ def test_ethiopia_provider_capabilities_are_not_live():
 
 def test_provider_catalogue_requires_authentication():
     assert client.get("/api/v1/payment/providers").status_code == 401
+
+
+def test_airline_service_catalog_is_explicitly_sandbox():
+    h = auth("catalogdetail")
+    r = client.get("/api/v1/airline/services/catalog", headers=h)
+    assert r.status_code == 200
+    data = r.json()
+    assert data["integration_live"] is False
+    assert {x["id"] for x in data["items"]} >= {"food_beverage", "extra_baggage", "inflight_wifi", "onboard_qr"}
+
+
+def test_receipt_is_owner_scoped_and_disclaims_external_settlement():
+    owner = auth("receiptowner")
+    payment = client.post("/api/v1/airline/services/pay", headers=owner, json={
+        "service": "In-flight Wi-Fi", "passenger_name": "Receipt User",
+        "flight_number": "ET302", "currency": "ETB", "amount": "100"
+    })
+    assert payment.status_code == 200
+    tid = payment.json()["transaction_id"]
+    receipt = client.get(f"/api/v1/transactions/{tid}/receipt", headers=owner)
+    assert receipt.status_code == 200
+    assert receipt.json()["receipt_type"] == "sandbox_transaction_receipt"
+    assert "not proof of external settlement" in receipt.json()["notice"]
+    other = auth("receiptother")
+    assert client.get(f"/api/v1/transactions/{tid}/receipt", headers=other).status_code == 404

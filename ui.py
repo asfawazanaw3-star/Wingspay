@@ -169,7 +169,7 @@ async function quote(){try{const p=$('pnr').value.trim(),c=$('tkCur').value;
  <button class="btn" onclick="payTicket()">ክፍያ ፈጽም / Pay now</button>`;$('quote').classList.remove('hidden');$('tkMsg').className='msg'}
  catch(e){$('quote').classList.add('hidden');say('tkMsg',e.message)}}
 async function payTicket(){try{const d=await api('/api/v1/tickets/pay','POST',{pnr:lastQ.pnr,currency:lastQ.currency});
- U=d.updated_user;draw();$('quote').classList.add('hidden');say('tkMsg','ክፍያው ተሳክቷል ✓ '+d.paid+' · '+d.transaction_id,1)}catch(e){say('tkMsg',e.message)}}
+ U=d.updated_user;draw();$('quote').classList.add('hidden');say('tkMsg','SANDBOX ONLY · Demo payment recorded: '+d.paid+' · No airline ticket was issued. Reference: '+d.transaction_id,1)}catch(e){say('tkMsg',e.message)}}
 const PROVIDERS={Wallet:['Telebirr Wallet (Ethiopia)','M-Pesa Mobile Money (Kenya)','MTN MoMo (Africa)'],Bank:['Commercial Bank of Ethiopia (CBE)','Nigerian Bank Transfer','Visa / USD Global','SEPA / Euro Bank']};
 function updateProviders(){const type=$('transferType').value;$('provider').innerHTML=PROVIDERS[type].map(x=>`<option>${esc(x)}</option>`).join('')}
 async function loadProviderDirectory(){try{

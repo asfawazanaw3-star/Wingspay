@@ -1,29 +1,27 @@
-# WingsPay Africa API — implementation and verification report
+# WingsPay v4.4 — Integration and verification report
 
-## Implemented in this build
+## Source merge
+This build uses the full WingsPay v4.3 application as its base and merges the Africa provider-directory work from the earlier `WingsPay_Africa_API_v1` build. The provider directory was not allowed to replace the richer v4.3 UI/API features.
 
-- Renamed the visible application/API brand to WingsPay.
-- Added a provider capability directory for pawaPay, Onafriq, SantimPay and PAPSS.
-- Added authenticated endpoints:
-  - `GET /api/v1/payment/providers`
-  - `GET /api/v1/payment/capabilities/{country_code}`
-- Added an African destination-country selector and provider directory panel to the transfer screen.
-- Changed the existing local transfer demo response to `status: simulated`, `external_payout: false`, and an explicit message that no external wallet or bank receives funds.
-- Added WingsPay-prefixed environment variables while retaining legacy WAHID aliases for existing installations.
-- Added `.env.example`, refreshed README and automated tests.
+## Preserved from v4.3
+- Professional navy / muted-gold / light-neutral interface.
+- Transfer screen with Wallet and Bank categories and provider selection.
+- Receive Money screen with QR explicitly marked not active.
+- Ethiopian Airlines ticket mock and separate airline services section.
+- Automatic reference generation; no user-entered reference.
+- API-key exposure removed; demo-only health reporting and explicit simulated transaction states.
+- No real funds movement or external provider integration.
 
-## Verification performed
+## Added in v4.4
+- Provider catalogue module for pawaPay, Onafriq, SantimPay, PAPSS and Flutterwave.
+- Authenticated provider catalogue and country-capability endpoints.
+- Destination-country provider directory in the Transfer screen.
+- Conservative country-level assertions; unknown country coverage is not presented as confirmed.
+- WingsPay-prefixed environment variables with legacy KinfPay aliases.
+- WingsPay reference prefix and updated README/tests.
 
-- Python syntax compilation: passed for `main.py`, `payment_providers.py`, and `ui.py`.
-- Automated tests: see test run output from the build process.
-- FastAPI smoke test: registration, authenticated provider catalogue, Ethiopia capabilities, and sandbox transfer response were exercised successfully.
+## Verification
+Verification completed: `python -m py_compile main.py ui.py payment_providers.py test_main.py` passed; `pytest -q` passed with **12 tests passed**.
 
-## Important limitations
-
-- No external payment API is connected in this build.
-- No real funds are accepted, credited, or sent to external wallets/banks.
-- pawaPay operator-level support varies; its public markets page lists Safaricom M-Pesa and Ethio telecom for Ethiopia, and its pricing page says cross-border settlements are currently unavailable for Ethiopia.
-- Onafriq's advertised network reach is not a guarantee that every route or payment type is open to WingsPay; direct partner onboarding and corridor confirmation are needed.
-- SantimPay merchant credentials are not configured; live merchant approval and separate payout enablement are required.
-- PAPSS requires a participating bank or authorized payment-provider relationship; it is not a consumer wallet gateway.
-- Before live operation, obtain appropriate legal/regulatory clearance, provider agreements, KYC/AML controls, callback signature verification, idempotency, reconciliation, refunds and operational monitoring.
+## Limitations
+No provider credentials, merchant accounts, live collection/payout rails, airline API or regulatory approvals are configured. The directory is informational only. A provider being listed does not mean WingsPay is approved to use it.

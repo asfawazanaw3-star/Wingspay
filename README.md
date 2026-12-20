@@ -1,68 +1,70 @@
-# WingsPay — Pan-African Payment API (prototype)
+# WingsPay — Pan-African Payment Orchestration Prototype
 
-**One API, multiple African payment networks.**
+**One API, One Africa**  
+**Current release:** v4.4 integrated prototype — sandbox/catalogue only
 
-## Current stage
+> **Important:** WingsPay is not a live payment processor. It does not collect or send real funds, credit recipient accounts, issue airline tickets, or connect to external payment providers. All wallet balances, transfers, FX calculations and airline service payments are simulated.
 
-This release adds a provider directory and country capability lookup to the existing FastAPI prototype. It is **not a live payment processor**: no external provider credentials are configured, and no real funds are collected or sent. The old local demo wallet and airline mock remain sandbox functionality only.
+## Implemented
+- FastAPI backend and mobile-first Amharic/English interface.
+- User registration, PBKDF2 password hashing, expiring bearer sessions and profile updates.
+- ETB/USD demo wallet balances and transaction history.
+- One Transfer screen with Wallet/Bank destination categories and provider dropdowns.
+- Destination-country provider directory for pawaPay, Onafriq, SantimPay, PAPSS and Flutterwave. It is a catalogue only; it does not indicate live WingsPay access.
+- Server-generated WingsPay transaction references for simulated transfers and airline-service payment records.
+- Receive Money screen with sandbox wallet ID; QR receiving is not active.
+- Separate Ethiopian Airlines section: ticket quote/payment mock, Food & Beverage, Extra Baggage, Wi-Fi, Airport/Partner Services, Lounge, Travel Packages and onboard QR Scan & Pay simulation.
+- Sandbox status labels and health endpoint that reports live payment/airline integrations as disabled.
+- API-key display/authentication disabled in this prototype.
 
-## Architecture direction
+## Provider directory and endpoints
+- `GET /api/v1/payment/providers` — authenticated provider catalogue.
+- `GET /api/v1/payment/capabilities/{country_code}` — providers with an explicit country listing.
+- `POST /api/v1/transfer` — simulated calculation only; no external payout.
+- `GET /api/v1/airline/services` and `POST /api/v1/airline/services/pay` — sandbox catalogue/payment simulation.
 
-WingsPay will own one API and a provider-adapter layer. Each provider adapter will be implemented and activated only after its API access, merchant agreement, country coverage, settlement path, compliance requirements and credentials have been confirmed.
+Provider country coverage is deliberately conservative. An empty country-code list means no direct country-level availability is asserted by this catalogue. A provider's advertised network does not establish WingsPay merchant eligibility. Reconfirm country, method, collection/payout direction, settlement route, fees, merchant approval and regulator permissions with the provider and relevant regulator before implementation.
 
-Initial candidates:
-
-- **pawaPay** — one integration for mobile-money collection and disbursement across its published African markets. Its published Ethiopia page lists Safaricom M-Pesa and Ethio telecom; pawaPay currently states cross-border settlements are unavailable for Ethiopia. Operator-level support must be checked for each transaction.
-- **Onafriq** — broad African payment network with API-led partner integrations. Network reach is not a guarantee that every corridor or use case is open to a new merchant; sales and due diligence are required.
-- **SantimPay** — Ethiopia-specific gateway candidate for local methods. Sandbox credentials and merchant onboarding are not configured yet; payouts need separate provider enablement.
-- **PAPSS** — bank/authorized-provider settlement infrastructure, not a direct consumer wallet gateway.
-
-## API endpoints added
-
-Authenticated endpoints:
-
-- `GET /api/v1/payment/providers` — provider catalogue.
-- `GET /api/v1/payment/providers?country=ET` — providers with explicitly listed country coverage.
-- `GET /api/v1/payment/capabilities/ET` — country capability shortlist.
-
-The returned `live_money_enabled` field is always `false` in this release.
+## Not implemented
+- Real provider adapters or authenticated API calls for pawaPay, Onafriq, SantimPay, PAPSS, Flutterwave or banks/mobile-money operators.
+- Real collections, payouts, wallet-to-wallet settlement or recipient crediting.
+- Receive QR generation, signed payment intents, merchant QR or Scan & Pay settlement.
+- Official Ethiopian Airlines booking/ticketing/NDC API; no ticket or airline service is issued.
+- Live FX, multi-currency safeguarded ledger, refunds, reconciliation or settlement.
+- Production KYC/AML, fraud monitoring, regulatory licensing and operational controls.
 
 ## Run locally
+Python 3.10+ recommended.
 
 ```bash
 python -m venv .venv
-# Windows: .venv\\Scripts\\activate
+# Windows: .venv\Scripts\activate
 # macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
 python main.py
 ```
+Open `http://127.0.0.1:8000`; API docs: `http://127.0.0.1:8000/docs`.
 
-Open `http://127.0.0.1:8000/docs` for API documentation.
-
-Run tests:
-
+Run checks:
 ```bash
+python -m py_compile main.py ui.py payment_providers.py test_main.py
 pytest -q
 ```
 
-## Configuration
+## Environment
+| Variable | Default | Purpose |
+|---|---|---|
+| `WINGSPAY_DB` | `wingspay_ledger.db` | SQLite path |
+| `WINGSPAY_DEMO_MODE` | `1` | Sandbox balances and mock ticket flow |
+| `PORT` | `8000` | HTTP port |
 
-Copy `.env.example` to `.env` for reference. The application reads `WINGSPAY_DB`, `WINGSPAY_DEMO_MODE` and `PORT` as environment variables (legacy `WAHID_*` aliases are retained). Provider secrets shown in the example are placeholders only; do not put real secrets in source files, chat messages, or public repositories.
+Legacy `KINFPAY_DB` and `KINFPAY_DEMO_MODE` names are accepted as fallback aliases. Setting demo mode to `0` does not activate live payment processing.
 
-## Before live payments
+## Production work still required
+1. Secure double-entry ledger, idempotency, concurrency-safe state transitions and immutable audit events.
+2. Provider-specific adapters, merchant onboarding, live credentials, signed callbacks, reconciliation and refund handling.
+3. Official airline integration and contractual approval.
+4. KYC/AML, sanctions/fraud controls, consumer protection, data protection and applicable NBE/other-country regulatory permissions.
+5. Secure secrets management, HTTPS, rate limiting, monitoring, backups and production database/deployment.
 
-1. Register the business and complete any applicable National Bank of Ethiopia/payment-service licensing or approved-partner requirements.
-2. Obtain merchant approval from each provider and confirm country-by-country collection and payout rails.
-3. Obtain sandbox credentials and complete provider certification/testing.
-4. Implement signed callbacks, transaction-status verification, idempotency, reconciliation, refunds and chargeback handling.
-5. Keep customer funds in an appropriately regulated settlement/ledger arrangement. Do not credit a WingsPay wallet merely because a browser redirects to a success page.
-6. Enable live transactions only after legal, security, provider and operational sign-off.
-
-## Project files
-
-- `main.py` — FastAPI app and existing demo wallet/airline flows.
-- `ui.py` — mobile web UI.
-- `payment_providers.py` — provider capability catalogue.
-- `test_main.py` — provider catalogue tests.
-- `requirements.txt` — Python dependencies.
-- `.env.example` — safe configuration template.
+Never place private keys, API secrets or merchant credentials in source code or chat. Use a server-side secret manager after provider approval.

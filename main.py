@@ -1,4 +1,4 @@
-"""WingsPay — FastAPI backend with pan-African payment-provider directory."""
+"""WingsPay v4.4 — FastAPI backend with provider directory (sandbox only)."""
 import hashlib, hmac, os, re, secrets, sqlite3, time, uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -12,16 +12,16 @@ from pydantic import BaseModel, Field
 
 from ui import PAGE
 
-DB_PATH = os.getenv("WINGSPAY_DB", os.getenv("WAHID_DB", "wingspay_ledger.db"))  # persistent disk in production
-DEMO = os.getenv("WINGSPAY_DEMO_MODE", os.getenv("WAHID_DEMO_MODE", "1")) == "1"  # local sandbox only
+DB_PATH = os.getenv("WINGSPAY_DB", os.getenv("KINFPAY_DB", "wingspay_ledger.db"))     # on Render use a persistent disk or Postgres
+DEMO = os.getenv("WINGSPAY_DEMO_MODE", os.getenv("KINFPAY_DEMO_MODE", "1")) == "1"        # sandbox money only; set 0 for production
 SESSION_HOURS = 12
 FEE_RATE, EAG_SHARE = Decimal("0.02"), Decimal("0.35")
 # TODO: replace static rates with a live FX source before real money moves.
 RATES = {"USD": Decimal(1), "EUR": Decimal("0.92"), "ETB": Decimal(125),
          "KES": Decimal(129), "NGN": Decimal(1550)}
 
-app = FastAPI(title="WingsPay API", version="4.0.0",
-              description="One API, One Africa — payment orchestration prototype")
+app = FastAPI(title="WingsPay API", version="4.4.0",
+              description="One API, One Africa — unified Pan-African payments")
 
 # ---------- helpers ----------
 def q2(x) -> Decimal: return Decimal(x).quantize(Decimal("0.01"), ROUND_HALF_UP)
@@ -102,7 +102,13 @@ class Transfer(BaseModel):
     sender_currency: str
     receiver_currency: str
     amount: Decimal = Field(gt=0, le=1_000_000, decimal_places=2)
-    merchant_reference: str = Field(default="DIRECT-TRANSFER", max_length=40)
+
+class AirlineServicePayment(BaseModel):
+    service: str = Field(min_length=3, max_length=80)
+    passenger_name: str = Field(min_length=2, max_length=80)
+    flight_number: str = Field(min_length=2, max_length=12)
+    currency: str
+    amount: Decimal = Field(gt=0, le=50000, decimal_places=2)
 
 class TicketPay(BaseModel):
     pnr: str = Field(min_length=5, max_length=8, pattern=r"^[A-Za-z0-9]+$")
@@ -110,33 +116,33 @@ class TicketPay(BaseModel):
 
 # ---------- auth ----------
 def pub(u) -> dict:
+    # Never expose the account API credential through profile/login responses.
     return {"user_id": u["user_id"], "full_name": u["full_name"], "username": u["username"],
-            "phone_or_email": u["contact"], "api_key": u["api_key"],
+            "phone_or_email": u["contact"],
             "balance_etb": u["etb"] / 100, "balance_usd": u["usd"] / 100}
 
-def current_user(authorization: Optional[str] = Header(None), x_api_key: Optional[str] = Header(None)):
+def current_user(authorization: Optional[str] = Header(None)):
     c = connect(); row = None
     try:
         if authorization and authorization.lower().startswith("bearer "):
-            row = c.execute("SELECT u.* FROM sessions s JOIN users u ON u.username=s.username "
-                            "WHERE s.token_hash=? AND s.expires_at>?",
-                            (sha(authorization[7:].strip()), now())).fetchone()
-        elif x_api_key:
-            row = c.execute("SELECT * FROM users WHERE api_key=?", (x_api_key,)).fetchone()
+            token = authorization[7:].strip()
+            if token:
+                row = c.execute("SELECT u.* FROM sessions s JOIN users u ON u.username=s.username "
+                                "WHERE s.token_hash=? AND s.expires_at>?",
+                                (sha(token), now())).fetchone()
     finally:
         c.close()
     if not row:
         raise HTTPException(401, "Authentication required.")
     return dict(row)
 
-# ---------- pan-African payment provider directory ----------
-from payment_providers import providers_for_country, provider_catalogue
+# ---------- African payment-provider directory (catalogue only) ----------
+from payment_providers import provider_catalogue, providers_for_country
 
 @app.get("/api/v1/payment/providers")
 def payment_providers(country: Optional[str] = None, user=Depends(current_user)):
-    """List integration candidates. This directory does not imply live connectivity."""
     items = providers_for_country(country) if country else provider_catalogue()
-    return {"brand": "WingsPay", "mode": "sandbox", "live_money_enabled": False,
+    return {"status": "catalogue_only", "live_money_enabled": False,
             "count": len(items), "providers": items}
 
 @app.get("/api/v1/payment/capabilities/{country_code}")
@@ -145,8 +151,7 @@ def payment_capabilities(country_code: str, user=Depends(current_user)):
     items = providers_for_country(code)
     return {"country": code, "provider_count": len(items),
             "live_money_enabled": False, "providers": items,
-            "note": "Availability is subject to provider onboarding, country permissions, and enabled rails."}
-
+            "note": "Catalogue only. Availability is subject to provider onboarding, country permissions, enabled rails and regulatory approval."}
 
 def new_session(c, username: str) -> str:
     token = secrets.token_urlsafe(32)
@@ -171,7 +176,7 @@ def register(r: Register):
         uid = f"WHD-{uuid.uuid4().hex[:6].upper()}"
         c.execute("INSERT INTO users VALUES(?,?,?,?,?,?,?,?,?,?)",
                   (uid, r.full_name.strip(), uname, r.phone_or_email.strip(), salt, h,
-                   f"whd_live_{secrets.token_hex(16)}", start_etb, start_usd, now()))
+                   None, start_etb, start_usd, now()))
         token = new_session(c, uname)
         user = dict(c.execute("SELECT * FROM users WHERE username=?", (uname,)).fetchone())
     return {"status": "success", "token": token, "user": pub(user)}
@@ -212,12 +217,13 @@ def debit(c, username: str, cur: str, amount: Decimal):
         raise HTTPException(400, f"Insufficient {'ETB' if col == 'etb' else 'USD'} balance. Please add money.")
     c.execute(f"UPDATE users SET {col}={col}-? WHERE username=?", (need, username))
 
-def record(c, username, typ, who, rail, src, dst, amount, fee, delivered, ref, prefix="WHD"):
+def record(c, username, typ, who, rail, src, dst, amount, fee, delivered, ref,
+           prefix="WHD", status="success"):
     eag = q2(fee * EAG_SHARE)
     tid = f"{prefix}-{uuid.uuid4().hex[:8].upper()}"
     c.execute("INSERT INTO txs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
               (tid, username, typ, who, rail, src, dst, str(amount), str(fee), str(eag),
-               str(fee - eag), str(delivered), ref, now(), "success"))
+               str(fee - eag), str(delivered), ref, now(), status))
     return tid, eag, fee - eag
 
 def fresh_user(c, username):
@@ -252,7 +258,9 @@ def topup(r: TopUp, user=Depends(current_user)):
         c.execute(f"UPDATE users SET {col}={col}+? WHERE username=?", (val, user["username"]))
         record(c, user["username"], "DEPOSIT", "Self Wallet", r.source_channel, cur, cur,
                r.amount, Decimal(0), r.amount, "TOPUP", "DEP")
-        return {"status": "success", "user": fresh_user(c, user["username"])}
+        return {"status": "success", "sandbox": True,
+                "message": "Demo credit only; no external funds were received.",
+                "user": fresh_user(c, user["username"])}
 
 @app.post("/api/v1/transfer")
 def transfer(p: Transfer, user=Depends(current_user)):
@@ -260,20 +268,27 @@ def transfer(p: Transfer, user=Depends(current_user)):
     fee = q2(p.amount * FEE_RATE)
     rate = RATES[dst] / RATES[src]
     delivered = q2((p.amount - fee) * rate)
+    reference = f"WPG-{datetime.now(timezone.utc):%Y%m%d}-{secrets.token_hex(3).upper()}"
     with tx() as c:
         debit(c, user["username"], src, p.amount)
-        tid, eag, wahid = record(c, user["username"], "TRANSFER", p.recipient_name,
-                                 p.destination_rail, src, dst, p.amount, fee, delivered, p.merchant_reference)
+        # No bank/mobile-money provider is connected yet. Record as simulation only.
+        tid, eag, wingspay = record(c, user["username"], "TRANSFER", p.recipient_name,
+                                 p.destination_rail, src, dst, p.amount, fee, delivered,
+                                 reference, status="simulated")
         updated = fresh_user(c, user["username"])
-    return {"status": "simulated", "external_payout": False, "message": "Sandbox simulation only; no money was sent to an external wallet or bank.", "brand": "WingsPay", "transaction_id": tid,
-            "merchant_reference": p.merchant_reference, "timestamp": now(),
+    return {"status": "simulated", "sandbox": True,
+            "message": "Calculation only. No funds were sent to a recipient or external payment rail.",
+            "brand": "WingsPay", "transaction_id": tid,
+            "reference": reference, "timestamp": now(),
             "sent_amount": f"{p.amount} {src}", "total_fee": f"{fee} {src}",
-            "revenue_split": {"ethiopian_airlines_share": f"{eag} {src}", "wingspay_share": f"{wahid} {src}"},
+            "revenue_split": {"ethiopian_airlines_share": f"{eag} {src}", "wingspay_share": f"{wingspay} {src}"},
             "fx_rate_applied": float(rate.quantize(Decimal("0.000001"))),
             "delivered_amount": f"{delivered} {dst}", "updated_user": updated}
 
 # ---------- Ethiopian Airlines ticket payments ----------
 def price_ticket(pnr: str, cur: str):
+    if not DEMO:
+        raise HTTPException(503, "Airline ticketing is unavailable until the official Ethiopian Airlines integration is connected.")
     b = GATEWAY.quote(pnr)
     if not b:
         raise HTTPException(404, "Booking (PNR) not found.")
@@ -301,8 +316,43 @@ def ticket_pay(p: TicketPay, user=Depends(current_user)):
         if not GATEWAY.confirm(pnr, tid):
             raise HTTPException(502, "Airline confirmation failed; payment rolled back.")
         updated = fresh_user(c, user["username"])
-    return {"status": "success", "transaction_id": tid, "pnr": pnr, "route": b["route"],
+    return {"status": "success", "sandbox": True,
+            "message": "Mock ticket-payment flow only; no airline ticket was issued.",
+            "transaction_id": tid, "pnr": pnr, "route": b["route"],
             "paid": f"{total} {cur}", "fee": f"{fee} {cur}", "updated_user": updated}
+
+AIRLINE_SERVICES = {
+    "In-flight Food & Beverage", "Extra Baggage Payment", "In-flight Wi-Fi",
+    "Airport Services / Partner Merchant", "Lounge Payment", "Travel Packages",
+    "QR Scan & Pay — Onboard Cashier"
+}
+
+@app.get("/api/v1/airline/services")
+def airline_services(user=Depends(current_user)):
+    return {"airline": "Ethiopian Airlines", "services": sorted(AIRLINE_SERVICES),
+            "sandbox": True, "integration_live": False}
+
+@app.post("/api/v1/airline/services/pay")
+def pay_airline_service(p: AirlineServicePayment, user=Depends(current_user)):
+    if p.service not in AIRLINE_SERVICES:
+        raise HTTPException(400, "Unsupported airline service.")
+    cur = need_currency(p.currency)
+    fee = q2(p.amount * FEE_RATE)
+    total = p.amount + fee
+    reference = f"WPG-AIR-{datetime.now(timezone.utc):%Y%m%d}-{secrets.token_hex(3).upper()}"
+    with tx() as c:
+        debit(c, user["username"], cur, total)
+        tid, _, _ = record(c, user["username"], "AIRLINE_SERVICE",
+                           f"{p.service} — {p.passenger_name}", "Ethiopian Airlines",
+                           cur, cur, total, fee, p.amount, reference,
+                           prefix="AIR", status="simulated")
+        updated = fresh_user(c, user["username"])
+    return {"status": "simulated", "sandbox": True,
+            "message": "Demo payment recorded only; airline service is not fulfilled without official integration.",
+            "service": p.service, "flight_number": p.flight_number,
+            "transaction_id": tid, "reference": reference,
+            "paid": f"{total} {cur}", "fee": f"{fee} {cur}",
+            "updated_user": updated}
 
 @app.get("/api/v1/transactions")
 def my_transactions(user=Depends(current_user)):
@@ -315,7 +365,15 @@ def my_transactions(user=Depends(current_user)):
 
 @app.get("/health")
 def health():
-    return {"status": "healthy", "brand": "WingsPay", "database": "connected", "demo_mode": DEMO}
+    try:
+        c = connect()
+        c.execute("SELECT 1").fetchone()
+        c.close()
+    except sqlite3.Error:
+        raise HTTPException(503, "Database unavailable.")
+    return {"status": "healthy", "brand": "WingsPay",
+            "database": "connected", "demo_mode": DEMO,
+            "payment_rails_live": False, "airline_integration_live": False}
 
 @app.get("/", response_class=HTMLResponse)
 def home():
